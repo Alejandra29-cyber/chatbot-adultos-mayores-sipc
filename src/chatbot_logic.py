@@ -1,9 +1,11 @@
+import io
 import re
 import os
 import sys
 import json
 import time
 import uuid
+import wave
 import shutil
 import logging
 import threading
@@ -76,6 +78,53 @@ _PREFIJOS_ERROR_GEMINI = (
 
 _CANDADO_ARCHIVOS = threading.Lock()
 
+
+def _amplificar_audio_bajo(audio_bytes, mime_type="audio/wav"):
+    """Eleva la ganancia cuando el audio tiene volumen bajo (común en adultos mayores)
+    para mejorar la comprensión de la IA sin saturar el sonido."""
+    if not audio_bytes or "wav" not in (mime_type or "").lower():
+        return audio_bytes
+    try:
+        with wave.open(io.BytesIO(audio_bytes), "rb") as lector:
+            params = lector.getparams()
+            frames = lector.readframes(lector.getnframes())
+
+        if params.sampwidth != 2 or not frames:
+            return audio_bytes
+
+        muestras = np.frombuffer(frames, dtype="<i2").astype(np.float32)
+        pico = float(np.max(np.abs(muestras)))
+        if pico <= 1.0:
+            return audio_bytes
+
+        rms = float(np.sqrt(np.mean(np.square(muestras))))
+        objetivo_pico = 28500.0
+        objetivo_rms = 7500.0
+        ganancia_pico = objetivo_pico / pico
+        ganancia_rms = (objetivo_rms / rms) if rms > 1.0 else ganancia_pico
+        ganancia = min(ganancia_pico, ganancia_rms, 22.0)
+
+        if ganancia <= 1.15:
+            return audio_bytes
+
+        # Suavizado ligero en valores altos para evitar recortes bruscos
+        escalado = muestras * ganancia
+        umbral = 24000.0
+        exceso = np.abs(escalado) > umbral
+        if np.any(exceso):
+            signo = np.sign(escalado[exceso])
+            mag = np.abs(escalado[exceso])
+            comprimido = umbral + (32767.0 - umbral) * np.tanh((mag - umbral) / (32767.0 - umbral))
+            escalado[exceso] = signo * comprimido
+
+        amplificado = np.clip(escalado, -32767.0, 32767.0).astype("<i2")
+        salida = io.BytesIO()
+        with wave.open(salida, "wb") as escritor:
+            escritor.setparams(params)
+            escritor.writeframes(amplificado.tobytes())
+        return salida.getvalue()
+    except Exception:
+        return audio_bytes
 
 
 # Rutas 
@@ -207,11 +256,14 @@ def transcribir_y_responder_audio(audio_bytes, mime_type="audio/wav"):
     if hasattr(audio_bytes, "read"):
         audio_bytes = audio_bytes.read()
 
+    audio_bytes = _amplificar_audio_bajo(audio_bytes, mime_type=mime_type)
+
     contenido = [
         types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
         SISTEMA_REGLAS
-        + "\n\nEscucha este mensaje de voz del usuario. Responde ÚNICAMENTE con un objeto JSON con dos campos: "
-        '"transcripcion" (lo que dijo el usuario, palabra por palabra, en español, sin comentarios; cadena vacía si no se entiende) y '
+        + "\n\nEscucha con mucha atención este mensaje de voz de una persona mayor (puede hablar muy bajito, despacio, con voz cansada o con algo de ruido). "
+        "Haz tu mayor esfuerzo por entender y transcribir lo que dice en español. Responde ÚNICAMENTE con un objeto JSON con dos campos: "
+        '"transcripcion" (lo que dijo el usuario en español, en texto plano; solo deja cadena vacía si es silencio absoluto o completamente ininteligible) y '
         '"respuesta" (tu respuesta muy cálida, empática y breve, en texto plano sin símbolos markdown).',
     ]
 
@@ -220,7 +272,9 @@ def transcribir_y_responder_audio(audio_bytes, mime_type="audio/wav"):
         try:
             resp = _generar_contenido(cliente, contenido, json_salida=True)
             transcripcion, respuesta = _extraer_json_audio(resp.text)
-            return {"transcripcion": transcripcion, "respuesta": respuesta, "ok": bool(respuesta)}
+            if not transcripcion and respuesta and respuesta != TEXTO_AUDIO_NO_ENTENDIDO:
+                transcripcion = respuesta
+            return {"transcripcion": transcripcion, "respuesta": respuesta, "ok": bool(respuesta and transcripcion)}
         except Exception as error:
             if ("503" in str(error) or "UNAVAILABLE" in str(error)) and intento < intentos - 1:
                 time.sleep(0.8 * (intento + 1))
